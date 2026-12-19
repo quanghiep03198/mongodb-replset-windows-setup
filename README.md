@@ -7,7 +7,7 @@ Script `ReplSet.ps1` giúp dựng nhanh replica set 3 node (Primary, Secondary, 
 - Windows PowerShell 5.1+ hoặc PowerShell 7+
 - MongoDB Server đã cài trên máy
 - `mongod.exe` có thể truy cập qua `PATH` hoặc biến môi trường
-- Khuyến nghị có `mongosh.exe` (để `initiate`/`verify` replica set đầy đủ)
+- `mongosh.exe` có thể truy cập qua `PATH` hoặc biến môi trường (bắt buộc để cấu hình và kiểm tra replica set)
 - Quyền Administrator nếu muốn cài/start Windows service
 
 ## 2. Cấu trúc thư mục khuyến nghị
@@ -61,6 +61,23 @@ Script sẽ tự dò executable theo thứ tự:
 4. Fallback local của node `27017\bin`
 
 ## 4. Cách chạy cơ bản
+
+Script tạo replica set mới hoặc điều chỉnh replica set đã tồn tại về hai
+node dữ liệu và một arbiter. Các thành viên dư sẽ bị loại khỏi cấu hình;
+thành viên có vai trò không phù hợp sẽ được loại rồi thêm lại. Script không
+xóa dữ liệu trên đĩa và không dùng reconfiguration cưỡng bức.
+
+**Lưu ý:** Sao lưu và kiểm tra trạng thái trước khi chạy trên replica set
+đang sử dụng. Việc thay đổi thành viên có thể ảnh hưởng bầu chọn và kết nối.
+Script thay đổi từng thành viên biểu quyết và chờ cấu hình được xác nhận;
+nếu MongoDB từ chối hoặc không có primary, script báo lỗi và các thay đổi
+đã thực hiện trước đó không được tự động hoàn tác. Nếu cần loại primary hiện
+tại, hãy chuyển primary sang node khác trước khi chạy lại. MongoDB cũng có
+thể yêu cầu cấu hình default write concern rõ ràng trước khi chuyển sang
+topology có arbiter; script không tự thay đổi thiết lập này.
+
+Hai node dữ liệu có thể đổi vai trò PRIMARY/SECONDARY sau bầu chọn; arbiter
+chỉ tham gia biểu quyết và không lưu bản sao dữ liệu.
 
 Trường hợp script nằm trong đúng thư mục base (ví dụ `...\rs0`):
 
@@ -141,9 +158,8 @@ Cách xử lý:
 
 ### Cannot find mongosh
 
-Script vẫn có thể chạy start/service, nhưng sẽ skip initiate/verify replica set khi không có `mongosh`.
-
-Khuyến nghị cài `mongosh` để chạy đầy đủ bước Step 2-5 và Step 10.
+Script dừng lại vì không thể tạo, điều chỉnh hoặc xác minh replica set.
+Cài `mongosh` và đảm bảo executable có thể được tìm thấy.
 
 ### This node was not started with replication enabled
 
@@ -172,5 +188,5 @@ Chỉ cần copy:
 Sau đó:
 
 1. Chỉnh `BasePath` hoặc đặt script ngay trong thư mục base
-2. Đảm bảo máy đích có `mongod` (và `mongosh` nếu muốn full verify)
+2. Đảm bảo máy đích có cả `mongod` và `mongosh`
 3. Chạy test trước bằng `-SkipServiceInstall`, sau đó chạy full để cài service

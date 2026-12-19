@@ -65,8 +65,10 @@ function Invoke-MongoShell {
 		[int]$RetryDelaySec = 2
 	)
 
+	$PSNativeCommandArgumentPassing = "Legacy"
+	$shellEval = $Eval -replace '(\\*)"', '$1$1\"'
 	for ($attempt = 1; $attempt -le $Retries; $attempt++) {
-		$output = & $MongoShPath --quiet --host $NodeHost --port $Port --eval $Eval 2>&1
+		$output = & $MongoShPath --quiet --host $NodeHost --port $Port --eval $shellEval 2>&1
 		if ($LASTEXITCODE -eq 0) {
 			return ($output | Out-String).Trim()
 		}
@@ -88,6 +90,7 @@ function Wait-NodeReady {
 	)
 
 	$deadline = (Get-Date).AddSeconds($TimeoutSec)
+	$lastError = $null
 	while ((Get-Date) -lt $deadline) {
 		try {
 			$out = Invoke-MongoShell -MongoShPath $MongoShPath -NodeHost $NodeHost -Port $Port -Eval "db.adminCommand({ ping: 1 }).ok"
@@ -96,10 +99,14 @@ function Wait-NodeReady {
 			}
 		}
 		catch {
+			$lastError = $_.Exception.Message
 		}
 		Start-Sleep -Seconds 2
 	}
 
+	if ($lastError) {
+		Write-Log "Last readiness check error for $NodeHost`:$Port`: $lastError" "WARN"
+	}
 	return $false
 }
 
@@ -170,6 +177,34 @@ function Get-NodeReplicationInfo {
 	}
 
 	return $obj
+}
+
+function Wait-ReplicaSetStable {
+	param(
+		[Parameter(Mandatory = $true)][string]$MongoShPath,
+		[Parameter(Mandatory = $true)][string]$NodeHost,
+		[Parameter(Mandatory = $true)][int]$PrimaryPort,
+		[Parameter(Mandatory = $true)][int]$SecondaryPort,
+		[Parameter(Mandatory = $true)][int]$ArbiterPort,
+		[Parameter(Mandatory = $true)][int]$TimeoutSec
+	)
+
+	$deadline = (Get-Date).AddSeconds($TimeoutSec)
+	$dataHosts = @("$NodeHost`:$PrimaryPort", "$NodeHost`:$SecondaryPort")
+	while ((Get-Date) -lt $deadline) {
+		$statusRaw = Invoke-MongoShell -MongoShPath $MongoShPath -NodeHost $NodeHost -Port $PrimaryPort -Eval "try { print(EJSON.stringify(rs.status())); } catch(e) { print(EJSON.stringify({ ok: 0, errmsg: e.message })); }"
+		$status = $statusRaw | ConvertFrom-Json
+		if ($status.ok -eq 1 -and @($status.members).Count -eq 3) {
+			$primary = @($status.members | Where-Object { $_.name -in $dataHosts -and $_.stateStr -eq "PRIMARY" -and $_.health -eq 1 })
+			$secondary = @($status.members | Where-Object { $_.name -in $dataHosts -and $_.stateStr -eq "SECONDARY" -and $_.health -eq 1 })
+			$arbiter = @($status.members | Where-Object { $_.name -eq "$NodeHost`:$ArbiterPort" -and $_.stateStr -eq "ARBITER" -and $_.health -eq 1 })
+			if ($primary.Count -eq 1 -and $secondary.Count -eq 1 -and $arbiter.Count -eq 1) {
+				return $true
+			}
+		}
+		Start-Sleep -Seconds 2
+	}
+	return $false
 }
 
 function Stop-MongodByPort {
@@ -390,7 +425,7 @@ try {
 }
 catch {
 	$hasMongoShell = $false
-	Write-Log "mongosh was not found. Replica set initiate/status checks will be skipped." "WARN"
+	throw "mongosh is required to initialize or verify the replica set. $($_.Exception.Message)"
 }
 
 Write-Log "mongod: $mongodPath" "INFO"
@@ -417,7 +452,10 @@ foreach ($port in $nodePorts) {
 		if ($hasMongoShell) {
 			$nodeReplicationInfo = Get-NodeReplicationInfo -MongoShPath $mongoshPath -NodeHost $NormalizedPrimaryHost -Port $port
 			$setName = $nodeReplicationInfo.setName
-			if ((-not $nodeReplicationInfo.replicationEnabled) -or ($setName -and $setName -ne $ReplicaSetName)) {
+			if ($setName -and $setName -ne $ReplicaSetName) {
+				throw "Node $NormalizedPrimaryHost`:$port belongs to replica set '$setName'; refusing to restart it."
+			}
+			if (-not $nodeReplicationInfo.replicationEnabled) {
 				Write-Log "Node $NormalizedPrimaryHost`:$port is not in expected replica-set mode (replicationEnabled=$($nodeReplicationInfo.replicationEnabled), setName='$setName'). Restarting node with --replSet." "WARN"
 				Stop-MongodByPort -Port $port
 				Start-Sleep -Seconds 2
@@ -466,70 +504,127 @@ foreach ($port in $nodePorts) {
 }
 
 if ($hasMongoShell) {
-	Write-Log "Step 2 - Check current replica set status" "INFO"
-	$rsStatusRaw = Invoke-MongoShell -MongoShPath $mongoshPath -NodeHost $NormalizedPrimaryHost -Port $PrimaryPort -Eval "try { print(EJSON.stringify(rs.status())); } catch(e) { print(EJSON.stringify({ ok: 0, errmsg: e.message })); }"
-	$rsStatus = $null
-
+	Write-Log "Step 2-3 - Initialize or reconcile replica set configuration" "INFO"
+	$configPort = $PrimaryPort
+	foreach ($port in $nodePorts) {
+		$info = Get-NodeReplicationInfo -MongoShPath $mongoshPath -NodeHost $NormalizedPrimaryHost -Port $port
+		if ($info.setName -eq $ReplicaSetName) {
+			$configPort = $port
+			break
+		}
+	}
+	$targetConfig = @{
+		setName = $ReplicaSetName
+		primary = "$NormalizedPrimaryHost`:$PrimaryPort"
+		secondary = "$NormalizedPrimaryHost`:$SecondaryPort"
+		arbiter = "$NormalizedPrimaryHost`:$ArbiterPort"
+		timeoutMS = $StartupTimeoutSec * 1000
+	} | ConvertTo-Json -Compress
+	$reconcileScript = @'
+(function () {
+  try {
+    const target = __TARGET_CONFIG__;
+    if (new Set([target.primary, target.secondary, target.arbiter]).size !== 3) {
+      throw new Error("The three node addresses must be distinct");
+    }
+    let admin = db;
+    let current;
+    try {
+      current = admin.adminCommand({ replSetGetConfig: 1 });
+    } catch (error) {
+      if (error.code !== 94 && error.codeName !== "NotYetInitialized") throw error;
+      current = { ok: 0, code: 94 };
+    }
+    if (current.ok !== 1) {
+      if (current.code !== 94 && current.codeName !== "NotYetInitialized") {
+        throw new Error("Cannot read replica set configuration: " + (current.errmsg || EJSON.stringify(current)));
+      }
+      const initiated = admin.adminCommand({ replSetInitiate: {
+        _id: target.setName,
+        members: [
+          { _id: 0, host: target.primary, priority: 2 },
+          { _id: 1, host: target.secondary, priority: 1 },
+          { _id: 2, host: target.arbiter, arbiterOnly: true }
+        ]
+      } });
+      if (initiated.ok !== 1) throw new Error("Initialization failed: " + initiated.errmsg);
+      print(EJSON.stringify({ ok: 1, action: "initialized" }));
+      return;
+    }
+    if (current.config._id !== target.setName) {
+      throw new Error("Node belongs to a different replica set: " + current.config._id);
+    }
+    const hello = admin.adminCommand({ hello: 1 });
+    if (!hello.isWritablePrimary) {
+      if (!hello.primary) throw new Error("No primary is available for reconfiguration");
+      admin = new Mongo("mongodb://" + hello.primary + "/?directConnection=true").getDB("admin");
+    }
+    const wanted = [
+      { host: target.primary, priority: 2 },
+      { host: target.secondary, priority: 1 },
+      { host: target.arbiter, arbiterOnly: true }
+    ];
+    function committedConfig() {
+      const deadline = Date.now() + target.timeoutMS;
+      while (Date.now() < deadline) {
+        const result = admin.adminCommand({ replSetGetConfig: 1, commitmentStatus: true });
+        if (result.ok !== 1) throw new Error("Cannot check configuration commitment: " + result.errmsg);
+        if (result.commitmentStatus) return result.config;
+        sleep(1000);
+      }
+      throw new Error("Timed out waiting for replica set configuration commitment");
+    }
+    function apply(config) {
+      config.version += 1;
+      const result = admin.adminCommand({ replSetReconfig: config });
+      if (result.ok !== 1) throw new Error("Reconfiguration failed: " + result.errmsg);
+      return committedConfig();
+    }
+    let config = committedConfig();
+    for (const member of config.members.slice()) {
+      const desired = wanted.find(item => item.host === member.host);
+      if (!desired || !!member.arbiterOnly !== !!desired.arbiterOnly) {
+        const activePrimary = admin.adminCommand({ hello: 1 });
+        if (activePrimary.me === member.host && activePrimary.isWritablePrimary) {
+          throw new Error("Cannot remove the current primary " + member.host + "; step it down first");
+        }
+        config.members = config.members.filter(item => item.host !== member.host);
+        config = apply(config);
+      }
+    }
+    for (const desired of wanted) {
+      if (!config.members.some(member => member.host === desired.host)) {
+        let id = 0;
+        while (config.members.some(member => member._id === id)) id++;
+        if (id > 255) throw new Error("No replica set member ID is available");
+        config.members.push(Object.assign({ _id: id }, desired));
+        config = apply(config);
+      }
+    }
+    print(EJSON.stringify({ ok: 1, action: "reconciled" }));
+  } catch (error) {
+    print(EJSON.stringify({ ok: 0, errmsg: error.message }));
+  }
+})();
+'@
+	$reconcileRaw = Invoke-MongoShell -MongoShPath $mongoshPath -NodeHost $NormalizedPrimaryHost -Port $configPort -Eval ($reconcileScript.Replace("__TARGET_CONFIG__", $targetConfig))
 	try {
-		$rsStatus = $rsStatusRaw | ConvertFrom-Json
+		$reconcileResult = $reconcileRaw | ConvertFrom-Json
 	}
 	catch {
-		throw "Cannot parse rs.status() output: $rsStatusRaw"
+		throw "Cannot parse replica set configuration result: $reconcileRaw"
 	}
-
-	$needsInit = $true
-	if ($rsStatus.ok -eq 1 -and $rsStatus.set -eq $ReplicaSetName) {
-		$needsInit = $false
-		Write-Log "Replica set $ReplicaSetName already exists." "WARN"
+	if ($reconcileResult.ok -ne 1) {
+		throw "Replica set configuration failed: $($reconcileResult.errmsg)"
 	}
-
-	if ($needsInit) {
-		Write-Log "Step 3 - Initialize replica set" "INFO"
-		$rsConfigJson = @"
-{
-  _id: '$ReplicaSetName',
-  members: [
-	{ _id: 0, host: '${NormalizedPrimaryHost}:$PrimaryPort', priority: 2 },
-	{ _id: 1, host: '${NormalizedPrimaryHost}:$SecondaryPort', priority: 1 },
-	{ _id: 2, host: '${NormalizedPrimaryHost}:$ArbiterPort', arbiterOnly: true }
-  ]
-}
-"@
-
-		$initRaw = Invoke-MongoShell -MongoShPath $mongoshPath -NodeHost $NormalizedPrimaryHost -Port $PrimaryPort -Eval "try { print(EJSON.stringify(rs.initiate($rsConfigJson))); } catch(e) { print(EJSON.stringify({ ok: 0, errmsg: e.message })); }"
-		$initObj = $initRaw | ConvertFrom-Json
-		if ($initObj.ok -ne 1) {
-			throw "rs.initiate failed: $initRaw"
-		}
-		Write-Log "rs.initiate completed successfully." "SUCCESS"
-	}
+	Write-Log "Replica set configuration $($reconcileResult.action)." "SUCCESS"
 
 	Write-Log "Step 4 - Wait for replica set to become stable" "INFO"
-	$verifyDeadline = (Get-Date).AddSeconds($StartupTimeoutSec)
-	$stable = $false
-	while ((Get-Date) -lt $verifyDeadline) {
-		$statusRaw = Invoke-MongoShell -MongoShPath $mongoshPath -NodeHost $NormalizedPrimaryHost -Port $PrimaryPort -Eval "try { print(EJSON.stringify(rs.status())); } catch(e) { print(EJSON.stringify({ ok: 0, errmsg: e.message })); }"
-		$statusObj = $statusRaw | ConvertFrom-Json
-
-		if ($statusObj.ok -eq 1) {
-			$primaryUp = $statusObj.members | Where-Object { $_.name -eq "$NormalizedPrimaryHost`:$PrimaryPort" -and $_.stateStr -eq "PRIMARY" }
-			$secondaryUp = $statusObj.members | Where-Object { $_.name -eq "$NormalizedPrimaryHost`:$SecondaryPort" -and $_.stateStr -eq "SECONDARY" }
-			$arbiterUp = $statusObj.members | Where-Object { $_.name -eq "$NormalizedPrimaryHost`:$ArbiterPort" -and $_.stateStr -eq "ARBITER" }
-
-			if ($primaryUp -and $secondaryUp -and $arbiterUp) {
-				$stable = $true
-				break
-			}
-		}
-
-		Start-Sleep -Seconds 2
-	}
-
-	if (-not $stable) {
+	if (-not (Wait-ReplicaSetStable -MongoShPath $mongoshPath -NodeHost $NormalizedPrimaryHost -PrimaryPort $PrimaryPort -SecondaryPort $SecondaryPort -ArbiterPort $ArbiterPort -TimeoutSec $StartupTimeoutSec)) {
 		throw "Replica set did not reach PRIMARY/SECONDARY/ARBITER state within timeout."
 	}
 
-Write-Log "Replica set state is correct: $PrimaryPort=PRIMARY, $SecondaryPort=SECONDARY, $ArbiterPort=ARBITER" "SUCCESS"
+	Write-Log "Replica set state is correct: data nodes $PrimaryPort/$SecondaryPort and arbiter $ArbiterPort." "SUCCESS"
 	Write-Log "Step 5 - Quick verification: rs.status().ok" "INFO"
 	$okValue = Invoke-MongoShell -MongoShPath $mongoshPath -NodeHost $NormalizedPrimaryHost -Port $PrimaryPort -Eval "rs.status().ok"
 	Write-Log "Verification result rs.status().ok = $okValue" "SUCCESS"
@@ -577,10 +672,8 @@ if ($hasMongoShell) {
 		throw "Primary is not ready after starting services."
 	}
 
-	$finalRaw = Invoke-MongoShell -MongoShPath $mongoshPath -NodeHost $NormalizedPrimaryHost -Port $PrimaryPort -Eval "try { print(EJSON.stringify(rs.status())); } catch(e) { print(EJSON.stringify({ ok: 0, errmsg: e.message })); }"
-	$finalObj = $finalRaw | ConvertFrom-Json
-	if ($finalObj.ok -ne 1) {
-		throw "Final verification failed: $finalRaw"
+	if (-not (Wait-ReplicaSetStable -MongoShPath $mongoshPath -NodeHost $NormalizedPrimaryHost -PrimaryPort $PrimaryPort -SecondaryPort $SecondaryPort -ArbiterPort $ArbiterPort -TimeoutSec $StartupTimeoutSec)) {
+		throw "Replica set did not reach PRIMARY/SECONDARY/ARBITER state after starting services."
 	}
 }
 else {
